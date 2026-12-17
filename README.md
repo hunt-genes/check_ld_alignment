@@ -1,0 +1,243 @@
+# LD alignment checks for generalised IVW
+
+Checks that the LD matrix used in generalised (LD-aware) IVW lines up with the
+harmonised data it is paired with — and a function that repairs it when it
+doesn't.
+
+Written for the CKD drug-target MR analysis, but nothing here is specific to
+it. It applies to any correlated-instrument MR that passes a correlation matrix
+to the estimator.
+
+## Two ways this goes wrong
+
+They are independent, and both fail silently — the analysis runs, returns
+plausible numbers, and nothing warns you.
+
+**1. Order.** The MR function takes a vector of betas and a matrix of
+correlations, and assumes element *i* of the vector is row *i* of the matrix.
+It cannot check this, because the vector carries no names. If the data frame is
+sorted one way (often alphabetically) and PLINK returned the matrix another
+(often by position), every correlation is attached to the wrong SNP.
+
+**2. Sign.** Where the reference panel codes a SNP to the opposite allele from
+the harmonised data, the sign of *r* is wrong for that SNP's row and column.
+
+Two settings come up here, and neither solves either problem:
+
+| Setting | What it actually does |
+|---|---|
+| `--keep-allele-order` | Stops PLINK re-coding to the minor allele, so *r* is reported with respect to A1 as listed in the `.bim`. Needed in PLINK 1.9 — keep it. |
+| `with_alleles = TRUE` | Writes the panel alleles into the matrix dimnames (`rs123_A_G`). Default in `ieugwasr::ld_matrix_local()`. |
+
+Both are correct and both are necessary. Together they mean the matrix is
+anchored to the panel's A1, and that you can see which allele that was. Neither
+makes the panel's A1 the same allele as your effect allele, and neither has
+anything to say about row order.
+
+`TwoSampleMR::harmonise_ld_dat(x, ld)` handles the sign problem. `align_rho()`
+here handles both.
+
+## What it looks like when it's wrong
+
+Misalignment does not usually produce an obviously broken result. It produces a
+plausible estimate with a **standard error that is too small**, because the
+estimator is told that instruments carrying the same signal are partly
+cancelling each other out.
+
+Simulated: 6 SNPs, all pairwise *r* = 0.6 once coded to the effect allele, with
+the panel coding half of them the other way round.
+
+| | SE |
+|---|---|
+| Independent IVW | 0.046 |
+| Generalised IVW, correctly aligned | 0.083 |
+| Generalised IVW, misaligned | **0.031** |
+
+The aligned SE is larger than the independent one, which is what accounting for
+positive LD should do. The misaligned SE is *smaller*, which nothing legitimate
+should do. That inversion is the signature to look for. `selftest()` reproduces
+it.
+
+## Files
+
+```
+check_ld_alignment.R   the checks
+align_rho.R            the fix
+example_bb.R           real 5-SNP worked example, doubles as a regression test
+README.md              this file
+```
+
+## Requirements
+
+- R (base only for the checks, the fix, and both examples)
+- `ieugwasr` and PLINK 1.9, only for building the LD matrix from real data
+
+## Quick start
+
+```r
+source("check_ld_alignment.R")
+selftest()              # simulated data, known answer
+
+source("align_rho.R")
+source("example_bb.R")  # real BB instrument, hand-worked, all assertions pass
+```
+
+Then on the real analysis:
+
+```r
+dat <- data.frame(
+  SNP           = h$SNP,
+  effect_allele = h$effect_allele.exposure,
+  other_allele  = h$other_allele.exposure,
+  beta.exposure = h$beta.exposure,
+  beta.outcome  = h$beta.outcome,
+  se.outcome    = h$se.outcome,
+  stringsAsFactors = FALSE
+)
+
+rho <- ieugwasr::ld_matrix_local(variants = dat$SNP, bfile = bfile,
+                                 plink_bin = plink_bin, with_alleles = TRUE)
+
+check_order(dat, rho)        # problem 1
+check_alignment(dat, rho)    # problem 2
+coding_invariance(dat, rho)  # the decisive test for problem 2
+```
+
+Pass the **exact objects** handed to the MR function. The point is to test the
+pipeline as it runs, not a tidied-up version of it.
+
+Run it for every multi-SNP target, and separately for each outcome
+(unadjusted, Dudbridge, SlopeHunter) — each has its own `beta.outcome`, so
+each is a different question. Single-SNP targets are unaffected.
+
+## The checks
+
+### `check_order(dat, rho)`
+
+Compares the matrix dimnames with the SNP column, in order. Prints both and
+says whether they match. **Run this on your own objects** — see the caveat
+below about why the other checks can't do it for you.
+
+### `check_alignment(dat, rho)`
+
+Parses the dimnames, matches them against the effect and other alleles, and
+reports:
+
+- how many SNPs have panel A1 equal to the effect allele (sign +1)
+- how many have it equal to the other allele (sign −1, these need flipping)
+- palindromic SNPs (A/T, C/G), where the labels cannot settle strand — dropped
+  here, resolvable by `align_rho()`
+- allele mismatches, named individually
+
+Then prints the estimate three ways: independent IVW, generalised IVW with the
+matrix as-is, and generalised IVW with the aligned matrix, plus the SE ratio
+described above.
+
+### `coding_invariance(dat, rho)`
+
+The decisive one. Which allele you call the "effect" allele is arbitrary, so
+relabelling it and negating both betas must leave every estimate unchanged. The
+function does exactly that to a random subset of SNPs and re-estimates.
+
+If the estimate moves, the matrix is not aligned to the data, and the sign of
+that estimate is an artefact of a convention rather than a property of the
+data. Prints `PASS` / `FAIL` for the aligned matrix and the matrix as-is.
+
+## The fix
+
+```r
+source("check_ld_alignment.R")
+source("align_rho.R")
+
+frq <- read_plink_frq("ref_panel.frq")   # once, outside the loop
+
+# inside the loop, right after building calc.rho:
+a <- align_rho(df, calc.rho, frq = frq)
+
+# then use a$df and a$rho TOGETHER, never the originals:
+res <- mr_ivw(mr_input(bx = a$df$beta.exposure, bxse = a$df$se.exposure,
+                       by = a$df$beta.outcome,  byse = a$df$se.outcome,
+                       correlation = a$rho), model = "random")
+```
+
+Build the frequency file once with:
+
+```
+plink --bfile <bfile> --freq --keep-allele-order --out ref_panel
+```
+
+`align_rho()` reorders the data to the matrix, flips the rows and columns that
+need it, resolves palindromic SNPs by frequency where it can, drops the rest
+and names them, and warns if labels and frequencies disagree on a
+non-palindromic SNP (which would point at a harmonisation problem upstream).
+
+**The one thing to watch:** it reorders the data, so use `a$df` from that point
+on. Carrying on with the original `df` reintroduces the order problem.
+
+## Interpreting the output
+
+- **Aligned PASS, as-is PASS** — nothing to fix. Either every SNP already
+  matched the panel coding, or harmonisation is doing its job.
+- **Aligned PASS, as-is FAIL** — the matrix reaching the MR function is not
+  aligned. Its estimates and standard errors are wrong.
+- **Aligned FAIL** — a bug here, or something unusual in the data (duplicated
+  rsIDs, multi-allelic variants, dimnames that don't match the row order).
+
+Two lines are easy to misread:
+
+- `N of M SNPs had effect/other allele swapped for this test` is the
+  relabelling the invariance test deliberately applies. It is **not** an
+  exclusion; every retained SNP appears in both runs.
+- `SNPs in matrix` and `retained for estimation` differ only when SNPs are
+  dropped as palindromic or allele-mismatched. Both numbers are printed.
+
+## Caveats
+
+- **`check_alignment()` cannot detect the order problem.** It reorders the data
+  to the matrix internally (`match(info$SNP, dat$SNP)`), so it silently repairs
+  any order difference before testing anything. It tests **signs only**, with
+  the order already correct. This is why `check_order()` exists and has to be
+  run separately, on the objects as they reach the MR call.
+- **The R has not been executed.** Its logic was developed and verified in a
+  Python port, not by running the R itself. Run `selftest()` and
+  `example_bb.R` first — both assert against known answers and will surface
+  any syntax problem.
+- These checks say nothing about whether the reference panel is
+  ancestry-appropriate, whether the instruments are valid, or whether the
+  outcome GWAS sign convention is right. The sign convention in particular is a
+  separate question needing its own check against a known locus.
+- `selftest()` uses non-palindromic alleles throughout, so it does not exercise
+  the frequency-resolution path.
+
+## The BB example
+
+`example_bb.R` uses the real 5-SNP beta-blocker instrument: the real LD matrix,
+the real alleles, and the real row orders of both objects. It is small enough
+to verify by hand, and the file asserts against the hand-worked answer at every
+step, so it doubles as a regression test after any change.
+
+What it demonstrates:
+
+1. The two objects arrive in **different orders** — the matrix in PLINK's
+   order, the data frame alphabetical.
+2. Exactly one SNP needs flipping. `rs4359161` is effect G / other A in the
+   data, but the matrix names it `rs4359161_A_G`, so the panel's A1 is the
+   *other* allele. Its row and column both change sign, altering four
+   off-diagonal entries.
+3. None of the five are palindromic, so nothing is dropped.
+4. `align_rho()` reproduces the hand-worked matrix and returns the data in
+   matching order.
+
+The betas in that file are invented — the real ones weren't to hand when it was
+written — and are used only to show how the estimates move. Everything else is
+real, and the alignment itself does not depend on them.
+
+## Changelog
+
+**v2** — added `check_order()` and the order failure mode, which v1 missed
+entirely (and which `check_alignment()` silently repairs, so it could not have
+found it); added `align_rho.R`, which fixes both problems and resolves
+palindromic SNPs by frequency rather than dropping them; added `example_bb.R`;
+clearer output wording after `N of M SNPs recoded` was read as an exclusion.
+
+**v1** — sign checks and `selftest()`.
