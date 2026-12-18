@@ -174,6 +174,36 @@ non-palindromic SNP (which would point at a harmonisation problem upstream).
 **The one thing to watch:** it reorders the data, so use `a$df` from that point
 on. Carrying on with the original `df` reintroduces the order problem.
 
+## Doesn't `harmonise_data()` already do this?
+
+No — it aligns a different pair of objects.
+
+`TwoSampleMR::harmonise_data()` aligns the **exposure to the outcome**, and for
+palindromic SNPs it infers strand from allele frequency (`action = 2`, the
+default; `action = 1` assumes forward strand and flips nothing; `action = 3`
+drops all palindromic SNPs).
+
+What happens here is the harmonised data against the **reference panel** — a
+third object that `harmonise_data()` never saw. Knowing that the exposure and
+outcome agree with each other says nothing about whether either agrees with the
+`.bim`. For non-palindromic SNPs the labels settle it; for palindromic SNPs they
+cannot, for exactly the reason `harmonise_data()` needed frequencies in the
+first place. So it is the same kind of inference against a different reference,
+not a repeat of the same work.
+
+What harmonisation does buy you: with `action = 2`, the palindromic SNPs still
+in `dat` are the ones whose EAF was informative, so the frequency step in
+`align_rho()` will usually succeed rather than drop them. The ambiguity window
+here (0.42–0.58) is the same 0.5 ± 0.08 that TwoSampleMR uses.
+
+There is also a shortcut. `check_alignment()` reports **matched only by
+complementing**: the number of non-palindromic SNPs that needed their alleles
+complemented to match the panel. If that is zero, the panel and the data share
+a strand throughout the set, and palindromic SNPs can be read off their labels —
+`align_rho(..., assume_same_strand = TRUE)` does that, and warns if the
+evidence contradicts it. If it is non-zero, strands genuinely differ somewhere
+and only frequencies can resolve the palindromes.
+
 ## Interpreting the output
 
 - **Aligned PASS, as-is PASS** — nothing to fix. Either every SNP already
@@ -233,6 +263,15 @@ written — and are used only to show how the estimates move. Everything else is
 real, and the alignment itself does not depend on them.
 
 ## Changelog
+
+**v2.1** — `alignment_signs()` now reports `complemented`, the non-palindromic
+SNPs that matched only after complementing, which is the evidence for or
+against assuming a shared strand; added `assume_same_strand` to `align_rho()`
+for resolving palindromic SNPs by label when that evidence supports it; fixed a
+latent bug where the old `resolve_palindromic` path assigned −1 to every
+palindromic SNP, because for those both the direct and the complemented pattern
+match and the second assignment won (never reachable with the defaults, but
+wrong if anyone had switched it on); added the `harmonise_data()` section above.
 
 **v2** — added `check_order()` and the order failure mode, which v1 missed
 entirely (and which `check_alignment()` silently repairs, so it could not have

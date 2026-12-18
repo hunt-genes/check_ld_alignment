@@ -166,24 +166,38 @@ check_order <- function(dat, rho, verbose = TRUE) {
 ##   - the SNP is palindromic (A/T or C/G), where the labels are the same on
 ##     either strand and so carry no information about which is which.
 ##     align_rho() can resolve these using allele frequencies.
-alignment_signs <- function(info, ea, oa, resolve_palindromic = FALSE) {
+## assume_same_strand: for palindromic SNPs only, take the labels at face
+##   value instead of returning NA. Only justified when no NON-palindromic SNP
+##   in the set needed complementing to match the panel -- see $complemented.
+alignment_signs <- function(info, ea, oa, assume_same_strand = FALSE) {
   ea <- toupper(ea); oa <- toupper(oa)
   a1 <- info$panel_a1; a2 <- info$panel_a2
   s  <- rep(NA_real_, length(ea))
 
   snv1  <- (nchar(ea) == 1 & nchar(oa) == 1)   # strand flips only make sense for SNVs
+  pal   <- snv1 & (ea == comp(oa))             # A/T or C/G
+
   same  <- (a1 == ea & a2 == oa)               # panel A1 is the effect allele
   swap  <- (a1 == oa & a2 == ea)               # panel A1 is the other allele
-  fsame <- snv1 & (a1 == comp(ea) & a2 == comp(oa))   # same, reported on the other strand
+  fsame <- snv1 & (a1 == comp(ea) & a2 == comp(oa))   # same, but other strand
   fswap <- snv1 & (a1 == comp(oa) & a2 == comp(ea))   # swapped, other strand
 
   s[same | fsame] <-  1
   s[swap | fswap] <- -1
 
-  pal <- snv1 & (ea == comp(oa))               # A/T or C/G
-  if (!resolve_palindromic) s[pal] <- NA_real_
+  ## For a palindromic SNP both patterns match at once (A/T on one strand is
+  ## T/A on the other), so the assignments above are meaningless there.
+  s[pal] <- NA_real_
+  if (assume_same_strand && any(pal))
+    s[pal] <- ifelse(a1[pal] == ea[pal], 1, -1)
 
-  list(sign = s, palindromic = pal, mismatch = is.na(s) & !pal)
+  ## Did any NON-palindromic SNP only match after complementing? If none did,
+  ## the panel and the data are on the same strand throughout this set, which
+  ## is the evidence for assume_same_strand.
+  complemented <- !pal & !(same | swap) & (fsame | fswap)
+
+  list(sign = s, palindromic = pal, complemented = complemented,
+       mismatch = is.na(s) & !pal)
 }
 
 
@@ -218,6 +232,10 @@ check_alignment <- function(dat, rho, label = "", verbose = TRUE) {
     if (any(al$palindromic))
       cat(sprintf("  palindromic (A/T, C/G)    : %d   <- dropped here; align_rho() can resolve by frequency\n",
                   sum(al$palindromic)))
+    cat(sprintf("  matched only by complementing: %d   <- %s\n", sum(al$complemented),
+                if (sum(al$complemented) == 0)
+                  "panel and data share a strand throughout this set"
+                else "panel and data differ in strand for some SNPs"))
     if (any(al$mismatch))
       cat(sprintf("  allele mismatch           : %d   <- %s\n", sum(al$mismatch),
                   paste(info$SNP[al$mismatch], collapse = ", ")))

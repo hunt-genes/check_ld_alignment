@@ -46,8 +46,23 @@ read_plink_frq <- function(path) {
 ##
 ## Returns: df (reordered, filtered), rho (aligned, same order), the sign
 ## vector used, and the names of any SNPs dropped.
+## assume_same_strand  for palindromic SNPs, take the panel labels at face
+##       value. Only justified when no non-palindromic SNP in the set needed
+##       complementing, which the function reports. Use it when frequencies
+##       are unavailable and you would otherwise drop usable SNPs.
+##
+## NOTE ON harmonise_data(): TwoSampleMR's harmonisation aligns the EXPOSURE to
+## the OUTCOME, using EAF to infer strand for palindromes (action = 2). That is
+## a different pair of objects from the one here, which is the harmonised data
+## against the REFERENCE PANEL -- a third object harmonise_data never saw. So
+## this is not a repeat of that work, it is the same kind of inference against
+## a different reference. What harmonise_data does buy you: with action = 2 the
+## palindromic SNPs left in dat are the ones whose EAF was informative, so the
+## frequency step below will usually succeed rather than drop them. The default
+## window here (0.42, 0.58) is the same 0.5 +/- 0.08 that TwoSampleMR uses.
 align_rho <- function(df, rho, frq = NULL, ambig = c(0.42, 0.58),
-                      eaf_col = "eaf.exposure", verbose = TRUE) {
+                      eaf_col = "eaf.exposure", assume_same_strand = FALSE,
+                      verbose = TRUE) {
 
   info <- parse_ld_names(rownames(rho))
   i    <- match(info$SNP, df$SNP)
@@ -65,9 +80,21 @@ align_rho <- function(df, rho, frq = NULL, ambig = c(0.42, 0.58),
   ## --- (2) signs ------------------------------------------------------------
   ea  <- toupper(df$effect_allele.exposure)
   oa  <- toupper(df$other_allele.exposure)
-  al  <- alignment_signs(info, ea, oa)
+  al  <- alignment_signs(info, ea, oa, assume_same_strand = assume_same_strand)
   s   <- al$sign
   pal <- al$palindromic
+
+  ## Evidence for or against the same-strand assumption: if no non-palindromic
+  ## SNP needed complementing, the panel and the data agree on strand here.
+  n_comp <- sum(al$complemented)
+  if (verbose && any(pal) && !assume_same_strand && is.null(frq))
+    message("Non-palindromic SNPs needing a strand flip: ", n_comp,
+            if (n_comp == 0)
+              ". None, so assume_same_strand = TRUE would be defensible here."
+            else ". Strand differs for some SNPs, so do NOT assume same strand.")
+  if (assume_same_strand && n_comp > 0)
+    warning("assume_same_strand = TRUE, but ", n_comp,
+            " non-palindromic SNP(s) needed complementing. The assumption looks wrong here.")
 
   ## Palindromic SNPs (A/T, C/G) read the same on either strand, so the labels
   ## cannot say whether the panel's A1 is the effect allele. Frequencies can,
