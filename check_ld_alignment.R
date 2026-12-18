@@ -59,9 +59,17 @@
 ##
 ## R enters through Omega, so a wrong sign anywhere in R feeds straight into
 ## both the estimate and its standard error.
-gen_ivw <- function(bx, by, sey, R, random = TRUE) {
+## model mirrors MendelianRandomization::mr_ivw exactly:
+##   "fixed"   residual standard error fixed at 1
+##   "random"  multiplicative random effects, floored at 1 (never deflates)
+##   "default" fixed with 3 variants or fewer, random with 4 or more
+gen_ivw <- function(bx, by, sey, R, model = c("default", "random", "fixed")) {
+  model <- match.arg(model)
   stopifnot(length(bx) == length(by), length(by) == length(sey))
   stopifnot(nrow(R) == length(bx), ncol(R) == length(bx))
+
+  n <- length(bx)
+  if (model == "default") model <- if (n < 4) "fixed" else "random"
 
   Omega <- outer(sey, sey) * R
   Oi    <- solve(Omega)
@@ -69,11 +77,11 @@ gen_ivw <- function(bx, by, sey, R, random = TRUE) {
   beta  <- as.numeric(t(bx) %*% Oi %*% by) / A
   se    <- sqrt(1 / A)
 
-  ## multiplicative random effects: inflate the SE if the variants disagree
-  ## more than their standard errors allow. Never deflate it (hence max(1, .)).
-  if (random && length(bx) > 2) {
+  ## Inflate the SE if the variants disagree more than their standard errors
+  ## allow. Never deflate it (hence max(1, .)), matching the package.
+  if (model == "random" && n > 1) {
     resid <- by - beta * bx
-    phi   <- as.numeric(t(resid) %*% Oi %*% resid) / (length(bx) - 1)
+    phi   <- as.numeric(t(resid) %*% Oi %*% resid) / (n - 1)
     se    <- se * sqrt(max(1, phi))
   }
   c(beta = beta, se = se, lo = beta - 1.96 * se, hi = beta + 1.96 * se)
@@ -82,12 +90,15 @@ gen_ivw <- function(bx, by, sey, R, random = TRUE) {
 ## Ordinary IVW, which ignores LD entirely. Used here as a reference point:
 ## it cannot be affected by the LD matrix, so it should be identical however
 ## the matrix is ordered or signed. If it ever moves, something else is wrong.
-ind_ivw <- function(bx, by, sey, random = TRUE) {
+ind_ivw <- function(bx, by, sey, model = c("default", "random", "fixed")) {
+  model <- match.arg(model)
+  n <- length(bx)
+  if (model == "default") model <- if (n < 4) "fixed" else "random"
   w    <- 1 / sey^2
   beta <- sum(w * bx * by) / sum(w * bx^2)
   se   <- sqrt(1 / sum(w * bx^2))
-  if (random && length(bx) > 2) {
-    phi <- sum(w * (by - beta * bx)^2) / (length(bx) - 1)
+  if (model == "random" && n > 1) {
+    phi <- sum(w * (by - beta * bx)^2) / (n - 1)
     se  <- se * sqrt(max(1, phi))
   }
   c(beta = beta, se = se)
@@ -209,7 +220,10 @@ alignment_signs <- function(info, ea, oa, assume_same_strand = FALSE) {
 ##
 ## NOTE: this reorders dat to the matrix internally, so it tests signs with
 ## the order already correct. Use check_order() on your own objects.
-check_alignment <- function(dat, rho, label = "", verbose = TRUE) {
+check_alignment <- function(dat, rho, label = "",
+                            model = c("default", "random", "fixed"),
+                            verbose = TRUE) {
+  model <- match.arg(model)
 
   info <- parse_ld_names(rownames(rho))
   i    <- match(info$SNP, dat$SNP)
@@ -255,10 +269,12 @@ check_alignment <- function(dat, rho, label = "", verbose = TRUE) {
 
   bx <- d2$beta.exposure; by <- d2$beta.outcome; sey <- d2$se.outcome
 
+  ## model defaults to the package's own rule, so these rows are comparable
+  ## with whatever mr_ivw() returns for the same target.
   res <- rbind(
-    "independent IVW"       = c(ind_ivw(bx, by, sey), lo = NA, hi = NA),
-    "gen IVW, matrix as-is" = gen_ivw(bx, by, sey, R_raw),
-    "gen IVW, aligned"      = gen_ivw(bx, by, sey, R_aligned)
+    "independent IVW"       = c(ind_ivw(bx, by, sey, model = model), lo = NA, hi = NA),
+    "gen IVW, matrix as-is" = gen_ivw(bx, by, sey, R_raw,     model = model),
+    "gen IVW, aligned"      = gen_ivw(bx, by, sey, R_aligned, model = model)
   )
 
   if (verbose) {

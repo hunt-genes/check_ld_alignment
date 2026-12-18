@@ -112,7 +112,7 @@ for (i in seq_along(keyExpName$id.exposure)) {
 
   IVWObject.correl <- MendelianRandomization::mr_ivw(
     MRInputObject.cor,
-    model        = "random",     # explicit: "default" is fixed effects at <4 SNPs
+    model        = "default",    # fixed effects at <4 SNPs, random at >=4
     distribution = "normal",
     alpha        = 0.05
   )
