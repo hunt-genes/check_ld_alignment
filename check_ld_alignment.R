@@ -120,10 +120,33 @@ parse_ld_names <- function(nms) {
     stop("LD dimnames have no alleles - was with_alleles = TRUE set?")
   data.frame(
     SNP      = sapply(parts, function(p) paste(p[seq_len(length(p) - 2)], collapse = "_")),
-    panel_a1 = toupper(sapply(parts, function(p) p[length(p) - 1])),
-    panel_a2 = toupper(sapply(parts, function(p) p[length(p)])),
+    panel_a1 = fix_true(toupper(sapply(parts, function(p) p[length(p) - 1]))),
+    panel_a2 = fix_true(toupper(sapply(parts, function(p) p[length(p)]))),
     stringsAsFactors = FALSE
   )
+}
+
+## ld_matrix_local() can return "TRUE" where the allele is T. The cause is
+## type coercion when the .bim allele column is read: a column whose values
+## are all "T" is taken for logical, and TRUE is pasted into the dimname. It
+## shows up most often with a single variant, but any set whose alleles are
+## all T in one column can trigger it. Repair it rather than working around
+## it per target.
+fix_true <- function(a) {
+  a[a == "TRUE"]  <- "T"
+  a[a == "FALSE"] <- "F"
+  a
+}
+
+## Repair the dimnames of a matrix in place, for code that compares pasted
+## "rsid_A1_A2" strings against rownames(rho) directly.
+fix_allele_names <- function(rho) {
+  nm <- rownames(rho)
+  if (is.null(nm)) return(rho)
+  info <- parse_ld_names(nm)                     # parse_ld_names repairs alleles
+  nm2  <- paste(info$SNP, info$panel_a1, info$panel_a2, sep = "_")
+  dimnames(rho) <- list(nm2, nm2)
+  rho
 }
 
 ## complement of a DNA base: A<->T, C<->G
@@ -236,6 +259,21 @@ check_alignment <- function(dat, rho, label = "",
   al <- alignment_signs(info, d$effect_allele, d$other_allele)
   s  <- al$sign
 
+  ## A single variant has no off-diagonal entries: the matrix is [1], and
+  ## flipping its sign gives (-1)(-1)*1 = 1. Alignment is therefore vacuous,
+  ## and the estimate is the Wald ratio however the allele is coded. Say so
+  ## and return rather than failing on an unresolvable palindromic SNP.
+  if (length(s) == 1) {
+    if (verbose) {
+      cat("\n=====", label, "=====\n")
+      cat("Single variant: the LD matrix is 1x1, so sign and order are\n",
+          "vacuous and the estimate is the Wald ratio. Nothing to check.\n", sep = "")
+    }
+    return(invisible(list(result = NULL, sign = 1, info = info,
+                          R_aligned = rho, R_raw = rho,
+                          order_was_same = TRUE, single = TRUE)))
+  }
+
   if (verbose) {
     cat("\n=====", label, "=====\n")
     cat(sprintf("SNPs in matrix: %d   (retained for estimation: %d)\n",
@@ -315,6 +353,11 @@ check_alignment <- function(dat, rho, label = "",
 ## that moves when you do this is not aligned, and the sign of its estimate is
 ## an artefact of a convention rather than a property of the data.
 coding_invariance <- function(dat, rho, seed = 1, verbose = TRUE) {
+  if (nrow(dat) < 2) {
+    if (verbose)
+      cat("\n===== coding-invariance test =====\nSingle variant: nothing to test.\n")
+    return(invisible(NULL))
+  }
   set.seed(seed)
   base <- check_alignment(dat, rho, verbose = FALSE)
 

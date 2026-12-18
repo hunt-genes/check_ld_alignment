@@ -70,6 +70,15 @@ align_rho <- function(df, rho, frq = NULL, ambig = c(0.42, 0.58),
     stop("SNPs in the LD matrix are missing from df: ",
          paste(info$SNP[is.na(i)], collapse = ", "))
 
+  ## Single variant: the matrix is [1] and flipping gives (-1)(-1)*1 = 1, so
+  ## the sign cannot affect anything and a palindromic SNP need not be
+  ## resolved. Return it unchanged instead of dropping it.
+  if (nrow(rho) == 1) {
+    if (verbose) cat("align_rho: 1 SNP, alignment vacuous (1x1 matrix)\n")
+    return(list(df = df[i, , drop = FALSE], rho = rho,
+                sign = 1, dropped = character(0), single = TRUE))
+  }
+
   ## --- (1) order ------------------------------------------------------------
   ## The matrix order governs: reordering a matrix means permuting rows AND
   ## columns together, which is easy to get wrong, whereas reordering a data

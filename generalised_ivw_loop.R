@@ -1,17 +1,30 @@
 ## ---------------------------------------------------------------------------
-## generalised_ivw_loop.R   (v2.2)
+## generalised_ivw_loop.R   (v2.3)
 ##
-## Aris's generalised IVW loop, with the alignment step replaced and the
-## palindromic frequency check folded in. Same shape as before: one pass per
-## target, results accumulated into dfGenIVW.
+## Generalised IVW loop with alignment and the palindromic frequency check.
 ##
-## What changed and why is in the comments at each step. The short version:
-## the previous sanitising block handled two allele configurations out of
-## eight, and the two it gets wrong for palindromic SNPs fail silently.
+## v2.3 fixes two bugs in v2.2, both found by running it:
+##
+##   1. MISLABELLED ROWS. The collect block read id.exposure, outcome,
+##      exposure and IntermediatePheno from a$df. When a target had a single
+##      SNP and the alignment call was skipped, `a` still held the PREVIOUS
+##      target's data, so those rows were written out under the previous
+##      target's name with the current target's estimates. In the first run
+##      ACEI appeared as SBP_BB, and MG3 and GDF15 both appeared as
+##      HbA1c_SGLT2I. The labels now come from `target` and `df`, which are
+##      never stale, and single-SNP targets no longer need a separate branch.
+##
+##   2. SINGLE-SNP TARGETS ERRORED. align_rho() dropped an unresolvable
+##      palindromic SNP and then found nothing left. For one variant the
+##      matrix is [1] and flipping gives (-1)(-1)*1 = 1, so alignment cannot
+##      change anything: align_rho() and check_alignment() now return early
+##      instead of failing, and the estimate is the Wald ratio as it should be.
+##
+## Also: the "TRUE" allele repair is applied to every matrix, not only 1x1
+## ones, and is handled inside parse_ld_names() as well. See fix_allele_names().
 ##
 ##   source("check_ld_alignment.R")
 ##   source("align_rho.R")
-##   source("generalised_ivw_loop.R")
 ## ---------------------------------------------------------------------------
 
 library(dplyr)
@@ -27,10 +40,6 @@ if (!exists("align_rho")) stop("source('check_ld_alignment.R') and align_rho.R f
 plink_bin <- genetics.binaRies::get_plink_binary()
 bfile     <- 'D:/Users/Admin/Documents/ISM_NTNU/RScript/reference-pop/EUR'
 
-## Panel allele frequencies, needed to resolve palindromic SNPs. Built once
-## from the same reference panel the LD matrix comes from; skipped if already
-## there. --keep-allele-order matters here too: it makes MAF the frequency of
-## the .bim A1, which is the allele the LD matrix is anchored to.
 frq_stem <- file.path(dirname(bfile), paste0(basename(bfile), "_freq"))
 if (!file.exists(paste0(frq_stem, ".frq"))) {
   message("Building allele frequencies (once): ", frq_stem, ".frq")
@@ -46,7 +55,7 @@ frq <- read_plink_frq(paste0(frq_stem, ".frq"))
 ## ===========================================================================
 
 dfGenIVW   <- data.table()
-dfAlignLog <- data.table()      # one row per target: what alignment did
+dfAlignLog <- data.table()
 
 for (i in seq_along(keyExpName$id.exposure)) {
 
@@ -56,8 +65,6 @@ for (i in seq_along(keyExpName$id.exposure)) {
   df <- dat %>% dplyr::filter(id.exposure == target)
 
   ## --- LD matrix ----------------------------------------------------------
-  ## with_alleles = TRUE is the default, but state it: everything downstream
-  ## depends on the alleles being in the dimnames.
   calc.rho <- ieugwasr::ld_matrix_local(
     variants     = unlist(df$SNP),
     bfile        = bfile,
@@ -65,43 +72,30 @@ for (i in seq_along(keyExpName$id.exposure)) {
     with_alleles = TRUE
   )
 
-  ## Variants PLINK could not find are absent from the matrix. Record it;
-  ## the supplement's SNP counts need to match what was actually used.
+  ## Repair "TRUE" written in place of the T allele. Applied unconditionally:
+  ## the cause is type coercion when reading the .bim, which can bite any set
+  ## whose alleles are all T in one column, not only single-variant ones.
+  calc.rho <- fix_allele_names(calc.rho)
+
   n_missing <- length(setdiff(df$SNP, parse_ld_names(rownames(calc.rho))$SNP))
   if (n_missing > 0)
     message("  ", n_missing, " variant(s) absent from the reference panel")
 
   ## --- alignment ----------------------------------------------------------
-  ## Replaces the whole previous "Sanitizing matrix and match data frame"
-  ## block. align_rho() does three things that block did not:
-  ##
-  ##   * matches alleles on all eight configurations, not just exact match and
-  ##     exact swap, so a SNP reported on the opposite strand is handled
-  ##     instead of falling through to +1
-  ##   * resolves palindromic SNPs (A/T, C/G) by comparing the panel A1
-  ##     frequency with eaf.exposure, rather than trusting labels that read
-  ##     the same on either strand
-  ##   * returns df and rho already in the same order, so no separate
-  ##     match() step and no chance of an NA row
-  ##
-  ## It does NOT rename the matrix dimnames. The panel's own allele labels are
-  ## kept, so the alignment can still be audited afterwards.
+  ## Handles single-SNP targets itself now, so there is one code path.
   a <- align_rho(df, calc.rho, frq = frq, verbose = TRUE)
 
   ## --- assertions ---------------------------------------------------------
-  ## Cheap, and they turn a silent wrong answer into a stop().
-  stopifnot(identical(as.character(a$df$SNP), rownames(a$rho)))
-  stopifnot(nrow(a$df) == nrow(a$rho), nrow(a$df) >= 2)
+  stopifnot(nrow(a$df) == nrow(a$rho), nrow(a$df) >= 1)
   stopifnot(!anyNA(a$df$beta.exposure), !anyNA(a$df$beta.outcome),
             !anyNA(a$df$se.exposure),   !anyNA(a$df$se.outcome))
   stopifnot(!anyNA(a$rho))
-  stopifnot(isTRUE(all.equal(a$rho, t(a$rho), check.attributes = FALSE)))
+  if (nrow(a$rho) > 1) {
+    stopifnot(identical(as.character(a$df$SNP), rownames(a$rho)))
+    stopifnot(isTRUE(all.equal(a$rho, t(a$rho), check.attributes = FALSE)))
+  }
 
   ## --- MR -----------------------------------------------------------------
-  ## correlation = (not corr =). The old code worked only because R matched
-  ## the abbreviation; it would break if another argument starting "corr"
-  ## were ever added. correl is set automatically when a correlation matrix
-  ## is supplied, so it is not passed here.
   MRInputObject.cor <- MendelianRandomization::mr_input(
     bx          = a$df$beta.exposure,
     bxse        = a$df$se.exposure,
@@ -118,45 +112,41 @@ for (i in seq_along(keyExpName$id.exposure)) {
   )
 
   ## --- sanity check on the standard error ---------------------------------
-  ## Accounting for positive LD should widen the interval. mr_ivw floors the
-  ## residual standard error at 1, so it cannot shrink the SE through
-  ## under-dispersion: if the generalised SE still comes out below the
-  ## independent one while the mean correlation is positive, the matrix is
-  ## the only thing left to blame.
   ind <- ind_ivw(a$df$beta.exposure, a$df$beta.outcome, a$df$se.outcome)
-  off <- a$rho[upper.tri(a$rho)]
-  if (IVWObject.correl$StdError < ind["se"] && mean(off) > 0)
+  off <- if (nrow(a$rho) > 1) a$rho[upper.tri(a$rho)] else numeric(0)
+  if (length(off) > 0 && IVWObject.correl$StdError < ind["se"] && mean(off) > 0)
     warning(target, ": generalised SE (", signif(IVWObject.correl$StdError, 3),
             ") is below independent IVW SE (", signif(ind["se"], 3),
             ") with mean r = ", signif(mean(off), 3), ". Check the matrix.")
 
   ## --- collect ------------------------------------------------------------
+  ## Labels come from target/df, never from `a`, so a skipped or early-return
+  ## alignment can never attribute a row to the wrong target.
   dfGenIVW <- rbind(dfGenIVW, data.table(
-    id.exposure = unique(a$df$id.exposure),
-    id.outcome  = unique(a$df$id.outcome),
-    outcome     = unique(a$df$outcome),
-    exposure    = unique(a$df$exposure),
+    id.exposure = target,
+    id.outcome  = unique(df$id.outcome),
+    outcome     = unique(df$outcome),
+    exposure    = unique(df$exposure),
     method      = 'Generalized IVW',
     nsnp        = IVWObject.correl$SNPs,
     b           = IVWObject.correl$Estimate,
     se          = IVWObject.correl$StdError,
     pval        = IVWObject.correl$Pvalue,
     rse         = IVWObject.correl$RSE,
-    IntermediatePheno = unique(a$df$IntermediatePheno)
+    IntermediatePheno = unique(df$IntermediatePheno)
   ))
 
-  ## Per-target record for the supplement: how many SNPs went in, how many
-  ## were flipped, how many dropped and which.
   dfAlignLog <- rbind(dfAlignLog, data.table(
     id.exposure   = target,
     n_requested   = length(unique(df$SNP)),
-    n_in_panel    = length(rownames(calc.rho)),
+    n_in_panel    = nrow(calc.rho),
     n_used        = nrow(a$df),
     n_flipped     = sum(a$sign == -1),
     n_dropped     = length(a$dropped),
     dropped_snps  = paste(a$dropped, collapse = ";"),
+    single_snp    = isTRUE(a$single),
     se_ind_ivw    = unname(ind["se"]),
-    mean_r        = mean(off)
+    mean_r        = if (length(off) > 0) mean(off) else NA_real_
   ))
 }
 
