@@ -61,11 +61,53 @@ it.
 ## Files
 
 ```
-check_ld_alignment.R   the checks
-align_rho.R            the fix
-example_bb.R           real 5-SNP worked example, doubles as a regression test
-README.md              this file
+check_ld_alignment.R    the checks
+align_rho.R             the fix
+generalised_ivw_loop.R  the analysis loop, alignment folded in
+package_route.R         package-only benchmark + per-target comparison
+example_bb.R            real 5-SNP worked example, doubles as a regression test
+README.md               this file
 ```
+
+## Doesn't the package already do this?
+
+Partly. The canonical route is:
+
+```r
+dat  <- TwoSampleMR::harmonise_data(exposure_dat, outcome_dat)
+mrin <- TwoSampleMR::dat_to_MRInput(dat, get_correlations = TRUE)
+MendelianRandomization::mr_ivw(mrin[[1]], correl = TRUE)
+```
+
+`dat_to_MRInput(get_correlations = TRUE)` calls `ld_matrix()` and then
+`harmonise_ld_dat()` internally. Two things to know:
+
+- It fetches the LD matrix from the OpenGWAS API, not a local panel, and is
+  capped at 500 variants. To use a local panel, call
+  `ieugwasr::ld_matrix(..., bfile =, plink_bin =)` — which dispatches to
+  `ld_matrix_local()` and lifts the cap — and then `harmonise_ld_dat()`
+  yourself. `package_route.R` does exactly that.
+- `harmonise_ld_dat()` does **not** reorder: it subsets both objects to the
+  shared SNPs and then asserts the orders match, stopping if they do not. So
+  the data has to be put in the matrix's order first.
+
+And the gap that matters here: `harmonise_ld_dat()` has **no palindromic
+handling**. An A/T or C/G SNP matches the reference in both orientations, so it
+passes the keep test and its flip is decided by the allele labels alone; allele
+frequency is not used to resolve strand. That is the same gap this repo exists
+to close, which is why `package_route.R` is a benchmark rather than a
+replacement: the two routes should agree exactly where there are no palindromic
+SNPs, and differ only where there are.
+
+Two further details of `harmonise_ld_dat()`: it flips the **data** (negating
+`beta.exposure` and `beta.outcome`) rather than the matrix, and it does not
+flip `eaf.exposure`. The estimate is unaffected, but its output should not be
+fed into anything that resolves strand by frequency afterwards.
+
+Its flip flag keys on the *second* allele in the dimname where `align_rho()`
+keys on the first. Those are exact complements, so the two produce opposite
+sign vectors and an identical aligned matrix (`D R D` with `D = -I` is `R`).
+Only the reported flip count differs.
 
 ## Requirements
 
